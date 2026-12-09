@@ -3,16 +3,47 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#pragma once
+
 #include <aidl/android/hardware/vibrator/BnVibrator.h>
+#include <android-base/thread_annotations.h>
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace aidl {
 namespace android {
 namespace hardware {
 namespace vibrator {
 
+// Must match kernel drivers/misc/haptic/richtap_drv.h (struct mmap_buf_format).
+#pragma pack(push, 4)
+struct RichtapMmapBuf {
+    uint8_t status;
+    uint8_t bit;
+    int16_t length;
+    uint32_t reserve;
+    RichtapMmapBuf* kernel_next;
+    RichtapMmapBuf* user_next;
+    uint8_t data[1000];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(RichtapMmapBuf) == 1024, "RichtapMmapBuf size mismatch with kernel");
+static_assert(offsetof(RichtapMmapBuf, data) == 24, "RichtapMmapBuf layout mismatch with kernel");
+
 class Vibrator : public BnVibrator {
   public:
     Vibrator();
+    ~Vibrator() override;
 
     ndk::ScopedAStatus getCapabilities(int32_t* _aidl_return) override;
     ndk::ScopedAStatus off() override;
@@ -24,8 +55,8 @@ class Vibrator : public BnVibrator {
     ndk::ScopedAStatus getSupportedEffects(std::vector<Effect>* _aidl_return) override;
     ndk::ScopedAStatus setAmplitude(float amplitude) override;
     ndk::ScopedAStatus setExternalControl(bool enabled) override;
-    ndk::ScopedAStatus getCompositionDelayMax(int32_t* maxDelayMs);
-    ndk::ScopedAStatus getCompositionSizeMax(int32_t* maxSize);
+    ndk::ScopedAStatus getCompositionDelayMax(int32_t* maxDelayMs) override;
+    ndk::ScopedAStatus getCompositionSizeMax(int32_t* maxSize) override;
     ndk::ScopedAStatus getSupportedPrimitives(std::vector<CompositePrimitive>* supported) override;
     ndk::ScopedAStatus getPrimitiveDuration(CompositePrimitive primitive,
                                             int32_t* durationMs) override;
@@ -44,6 +75,92 @@ class Vibrator : public BnVibrator {
     ndk::ScopedAStatus getSupportedBraking(std::vector<Braking>* supported) override;
     ndk::ScopedAStatus composePwle(const std::vector<PrimitivePwle>& composite,
                                    const std::shared_ptr<IVibratorCallback>& callback) override;
+
+  private:
+    enum class StepType {
+        WAIT,
+        PREBAKED,
+        ON_WINDOW,
+        RTP_BURST,
+    };
+
+    struct RtpEvent {
+        int32_t delayMs = 0;
+        CompositePrimitive primitive = CompositePrimitive::NOOP;
+        float scale = 0.0f;
+    };
+
+    struct JobStep {
+        int32_t delayMs = 0;
+        int32_t durationMs = 0;
+        StepType type = StepType::WAIT;
+        uint32_t prebakedId = 0;
+        int32_t prebakedStrength = 0;
+        float gainScale = 1.0f;
+        std::vector<RtpEvent> rtpEvents;
+    };
+
+    struct Job {
+        uint64_t generation = 0;
+        std::chrono::steady_clock::time_point startTime;
+        std::vector<JobStep> steps;
+    };
+
+    mutable std::mutex mMutex;
+    std::condition_variable mCv;
+    std::thread mWorker;
+
+    uint64_t mGeneration GUARDED_BY(mMutex) = 0;
+    bool mStopping GUARDED_BY(mMutex) = false;
+    bool mHasJob GUARDED_BY(mMutex) = false;
+    bool mJobActive GUARDED_BY(mMutex) = false;
+    bool mAacActive GUARDED_BY(mMutex) = false;
+    bool mRtpActive GUARDED_BY(mMutex) = false;
+    Job mPendingJob GUARDED_BY(mMutex);
+    std::shared_ptr<IVibratorCallback> mActiveCallback GUARDED_BY(mMutex) = nullptr;
+
+    bool mIsOnMode GUARDED_BY(mMutex) = false;
+    int32_t mPendingOnMs GUARDED_BY(mMutex) = 0;
+    float mCurrentAmplitude GUARDED_BY(mMutex) = 1.0f;
+
+    bool mAacReady = false;
+    bool mSfdcReady = false;
+    float mResonantFreqHz = 170.0f;
+
+    // 6 kHz RichTap RTP engine (/dev/aac_richtap) for ICSense RT6010
+    static constexpr size_t kPrimitiveCount = static_cast<size_t>(CompositePrimitive::LOW_TICK) + 1;
+    std::string mRichtapDevPath;
+    int mRtpFd GUARDED_BY(mMutex) = -1;
+    RichtapMmapBuf* mRtpMap GUARDED_BY(mMutex) = nullptr;
+    size_t mRtpMapSize GUARDED_BY(mMutex) = 0;
+    bool mRtpInitAttempted GUARDED_BY(mMutex) = false;
+    std::array<std::vector<int8_t>, kPrimitiveCount> mPrimitiveWaves;
+
+    void initPrimitiveWaves();
+    const std::vector<int8_t>* getPrimitiveWave(CompositePrimitive primitive) const;
+    bool ensureRtpReadyLocked() REQUIRES(mMutex);
+    void stopRtpLocked() REQUIRES(mMutex);
+    void stopAacLocked() REQUIRES(mMutex);
+    bool waitUntilCancelledLocked(std::unique_lock<std::mutex>& lock, uint64_t gen,
+                                  std::chrono::steady_clock::time_point deadline) REQUIRES(mMutex);
+    bool streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t gen,
+                              const std::vector<RtpEvent>& events, int32_t totalDurationMs,
+                              std::chrono::steady_clock::time_point burstStart) REQUIRES(mMutex);
+    bool streamRtpContinuousLocked(std::unique_lock<std::mutex>& lock, uint64_t gen,
+                                   int32_t durationMs,
+                                   std::chrono::steady_clock::time_point startTime) REQUIRES(mMutex);
+
+    void updateF0(bool continuous) const;
+    void setGainLocked(uint8_t gain) REQUIRES(mMutex);
+    void playPrebakedLocked(uint32_t id, int32_t strength, float gainLevel) REQUIRES(mMutex);
+    bool playOnWindowLocked(int32_t timeoutMs, float amplitude) REQUIRES(mMutex);
+
+    void workerLoop();
+    static bool isTransientTapBurst(const std::vector<RtpEvent>& events);
+    static std::vector<JobStep> buildRtpComposeSteps(const std::vector<CompositeEffect>& composite);
+    static std::vector<JobStep> buildFallbackComposeSteps(
+            const std::vector<CompositeEffect>& composite);
+    static void notifyCallback(const std::shared_ptr<IVibratorCallback>& callback);
 };
 
 }  // namespace vibrator
