@@ -1,5 +1,0 @@
-service vendor.light-glyph /vendor/bin/hw/android.hardware.lights-service.glyph
-    class hal
-    user system
-    group system
-    shutdown critical
