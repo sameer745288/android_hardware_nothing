@@ -55,6 +55,8 @@ constexpr float kGainGamma = 1.15f;
 
 // Continuous on() windows shorter than this play as a crisp click.
 constexpr int32_t kOnTransientMaxMs = 100;
+// Faintest click, as a share of the requested amplitude, so the shortest can still be felt.
+constexpr float kOnTransientMinScale = 0.25f;
 constexpr int32_t kEnvelopeMinMs = 55;
 constexpr int32_t kEnvelopeRampMs = 15;
 constexpr int32_t kOnAmplitudeWaitMs = 5;
@@ -141,6 +143,13 @@ float strengthToRtpScale(EffectStrength es) {
         default:
             return 1.00f;
     }
+}
+
+// Apps such as Gboard set their strength through the length, which a click does not have.
+float onDurationToScale(int32_t durationMs) {
+    const float length =
+            std::clamp(static_cast<float>(durationMs) / kOnTransientMaxMs, 0.0f, 1.0f);
+    return kOnTransientMinScale + (1.0f - kOnTransientMinScale) * std::sqrt(length);
 }
 
 uint8_t levelToGain(float level) {
@@ -1275,7 +1284,8 @@ void Vibrator::workerLoop() {
                         }
                         mPendingOnMs = 0;
                         if (step.durationMs <= kOnTransientMaxMs && ensureRtpReadyLocked()) {
-                            const float scale = std::clamp(mCurrentAmplitude, 0.0f, 1.0f);
+                            const float scale = std::clamp(mCurrentAmplitude, 0.0f, 1.0f) *
+                                                onDurationToScale(step.durationMs);
                             cancelled = streamRtpBurstLocked(
                                     lock, job.generation,
                                     {{0, CompositePrimitive::CLICK, scale}},
