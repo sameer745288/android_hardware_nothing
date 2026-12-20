@@ -16,6 +16,7 @@ cc_binary {
         "android.hardware.vibrator.service.nothing-rt_ics.xml",
     ],
     srcs: [
+        "HapticWaves.cpp",
         "service.cpp",
         "Vibrator.cpp",
     ],
@@ -38,7 +39,11 @@ cc_binary {
 cc_test {
     name: "nothing_vibrator_test",
     vendor: true,
-    srcs: ["Vibrator.cpp", "tests/VibratorTest.cpp"],
+    srcs: [
+        "HapticWaves.cpp",
+        "Vibrator.cpp",
+        "tests/VibratorTest.cpp",
+    ],
     local_include_dirs: ["."],
     shared_libs: [
         "libcutils",

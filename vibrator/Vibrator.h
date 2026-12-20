@@ -19,6 +19,8 @@
 #include <thread>
 #include <vector>
 
+#include "HapticWaves.h"
+
 namespace aidl {
 namespace android {
 namespace hardware {
@@ -86,7 +88,7 @@ class Vibrator : public BnVibrator {
 
     struct RtpEvent {
         int32_t delayMs = 0;
-        CompositePrimitive primitive = CompositePrimitive::NOOP;
+        haptics::Wave wave = haptics::Wave::CLICK;
         float scale = 0.0f;
     };
 
@@ -128,16 +130,16 @@ class Vibrator : public BnVibrator {
     float mResonantFreqHz = 170.0f;
 
     // 6 kHz RichTap RTP engine (/dev/aac_richtap) for ICSense RT6010
-    static constexpr size_t kPrimitiveCount = static_cast<size_t>(CompositePrimitive::LOW_TICK) + 1;
     std::string mRichtapDevPath;
     int mRtpFd GUARDED_BY(mMutex) = -1;
     RichtapMmapBuf* mRtpMap GUARDED_BY(mMutex) = nullptr;
     size_t mRtpMapSize GUARDED_BY(mMutex) = 0;
     bool mRtpInitAttempted GUARDED_BY(mMutex) = false;
-    std::array<std::vector<int8_t>, kPrimitiveCount> mPrimitiveWaves;
+    std::array<std::vector<int8_t>, haptics::kWaveCount> mWaves;
 
-    void initPrimitiveWaves();
-    const std::vector<int8_t>* getPrimitiveWave(CompositePrimitive primitive) const;
+    const std::vector<int8_t>& getWave(haptics::Wave wave) const {
+        return mWaves[static_cast<size_t>(wave)];
+    }
     bool ensureRtpReadyLocked() REQUIRES(mMutex);
     void stopRtpLocked() REQUIRES(mMutex);
     void stopAacLocked() REQUIRES(mMutex);
@@ -156,7 +158,6 @@ class Vibrator : public BnVibrator {
     bool playOnWindowLocked(int32_t timeoutMs, float amplitude) REQUIRES(mMutex);
 
     void workerLoop();
-    static bool isTransientTapBurst(const std::vector<RtpEvent>& events);
     static std::vector<JobStep> buildRtpComposeSteps(const std::vector<CompositeEffect>& composite);
     static std::vector<JobStep> buildFallbackComposeSteps(
             const std::vector<CompositeEffect>& composite);

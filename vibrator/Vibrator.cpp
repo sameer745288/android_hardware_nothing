@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "HapticWaves.h"
 #include "aac_vibra_function.h"
 #include "ics_haptic_function.h"
 
@@ -25,6 +26,9 @@ namespace aidl {
 namespace android {
 namespace hardware {
 namespace vibrator {
+
+using haptics::Wave;
+using haptics::waveDesign;
 
 namespace {
 
@@ -37,7 +41,6 @@ constexpr int32_t kDoubleClickDurationMs = 88;
 
 constexpr float kSfdcF0Min = 50.0f;
 constexpr float kSfdcF0Max = 500.0f;
-constexpr float kDefaultResonantFreqHz = 170.0f;
 
 constexpr int32_t kHeV1Version = 1;
 constexpr int32_t kHeV1TypeTransient = 0x1001;
@@ -58,7 +61,9 @@ constexpr int32_t kOnTransientMaxMs = 100;
 // Faintest click, as a share of the requested amplitude, so the shortest can still be felt.
 constexpr float kOnTransientMinScale = 0.25f;
 constexpr int32_t kEnvelopeMinMs = 55;
-constexpr int32_t kEnvelopeRampMs = 15;
+// Calls and alarms fade in and out.
+constexpr int32_t kEnvelopeRampMinMs = 15;
+constexpr int32_t kEnvelopeRampMaxMs = 40;
 constexpr int32_t kOnAmplitudeWaitMs = 5;
 constexpr int32_t kRtpContinuousChunkMs = 30;
 constexpr int32_t kRtpContinuousLeadMs = 600;
@@ -81,29 +86,19 @@ constexpr size_t kRichtapMmapPageOrder = 2;
 constexpr int32_t kRtpSlotTimeoutMs = 500;
 
 // ICSense RT6010 hardware stream rate is 6 kHz (~35.3 samples/cycle at 170 Hz).
-constexpr int32_t kRtpSampleRateHz = 6000;
-constexpr int32_t kRtpSamplesPerMs = kRtpSampleRateHz / 1000;
+constexpr int32_t kRtpSampleRateHz = haptics::kSampleRateHz;
+constexpr int32_t kRtpSamplesPerMs = haptics::kSamplesPerMs;
 constexpr int32_t kRtpMaxInlineGapMs = 200;
-constexpr int32_t kRtpDrainMarginMs = 2;
+// The driver starts a little late. Stopping before the quiet end would cut the motion.
+constexpr int32_t kRtpDrainMarginMs = 6;
 constexpr float kRtpScaleExponent = 0.72f;
 constexpr float kRtpSilentScaleThreshold = 0.015f;
-constexpr float kRtpQuietAccentRatio = 0.5f;
-constexpr float kRtpQuietAccentRiseBoost = 1.7f;
-constexpr float kRtpQuietAccentFallBoost = 2.8f;
-constexpr double kLraNominalQ = 8.0;
 
 // RT6010 kernel RICHTAP_SETTING_GAIN clamps at 0x80 (1.0x full hardware gain).
 constexpr uint8_t kRtpHardwareGain = 0x80;
 
-// Primitive durations in ms
-constexpr int32_t kPrimClickDurationMs = 12;
-constexpr int32_t kPrimLightTickDurationMs = 9;
-constexpr int32_t kPrimLowTickDurationMs = 12;
-constexpr int32_t kPrimThudDurationMs = 35;
-constexpr int32_t kPrimQuickRiseDurationMs = 60;
-constexpr int32_t kPrimSlowRiseDurationMs = 120;
-constexpr int32_t kPrimQuickFallDurationMs = 40;
-constexpr int32_t kPrimSpinDurationMs = 130;
+// Drive of a run of low ticks, which plays as one continuous texture.
+constexpr double kLowTickRunPeak = 66.0;
 
 constexpr double kTwoPi = 6.28318530717958647692;
 constexpr double kPi = 3.14159265358979323846;
@@ -178,174 +173,53 @@ bool fallbackPrimitiveToEffect(CompositePrimitive p, uint32_t* id, int32_t* dura
     }
 }
 
-bool getPrimitiveDurationInternal(CompositePrimitive p, int32_t* durationMs) {
+bool primitiveToWave(CompositePrimitive p, Wave* wave) {
     switch (p) {
-        case CompositePrimitive::NOOP:
-            *durationMs = 0;
-            return true;
         case CompositePrimitive::CLICK:
-            *durationMs = kPrimClickDurationMs;
+            *wave = Wave::CLICK;
             return true;
         case CompositePrimitive::THUD:
-            *durationMs = kPrimThudDurationMs;
+            *wave = Wave::THUD;
             return true;
         case CompositePrimitive::SPIN:
-            *durationMs = kPrimSpinDurationMs;
+            *wave = Wave::SPIN;
             return true;
         case CompositePrimitive::QUICK_RISE:
-            *durationMs = kPrimQuickRiseDurationMs;
+            *wave = Wave::QUICK_RISE;
             return true;
         case CompositePrimitive::SLOW_RISE:
-            *durationMs = kPrimSlowRiseDurationMs;
+            *wave = Wave::SLOW_RISE;
             return true;
         case CompositePrimitive::QUICK_FALL:
-            *durationMs = kPrimQuickFallDurationMs;
+            *wave = Wave::QUICK_FALL;
             return true;
         case CompositePrimitive::LIGHT_TICK:
-            *durationMs = kPrimLightTickDurationMs;
+            *wave = Wave::TICK;
             return true;
         case CompositePrimitive::LOW_TICK:
-            *durationMs = kPrimLowTickDurationMs;
+            *wave = Wave::LOW_TICK;
             return true;
         default:
             return false;
     }
 }
 
+bool getPrimitiveDurationInternal(CompositePrimitive p, int32_t* durationMs) {
+    if (p == CompositePrimitive::NOOP) {
+        *durationMs = 0;
+        return true;
+    }
+    Wave wave;
+    if (!primitiveToWave(p, &wave)) {
+        return false;
+    }
+    *durationMs = waveDesign(wave).durationMs;
+    return true;
+}
+
 int8_t clampPcmSample(double v) {
     const int rounded = static_cast<int>(std::lround(v));
     return static_cast<int8_t>(std::clamp(rounded, -127, 127));
-}
-
-// Active-braked drive via inverse 2nd-order LRA model:
-//   u(t) = x(t) + x'(t) / (w0 * Q) + x''(t) / w0^2
-std::vector<int8_t> inverseLraDrive(const std::vector<double>& targetX, int32_t totalMs,
-                                    double f0Hz, double peakAmp) {
-    const size_t totalSamples = static_cast<size_t>(totalMs) * kRtpSamplesPerMs;
-    const size_t activeSamples = std::min(totalSamples, targetX.size());
-    std::vector<int8_t> out(totalSamples, 0);
-    if (activeSamples == 0) {
-        return out;
-    }
-
-    const double dt = 1.0 / static_cast<double>(kRtpSampleRateHz);
-    const double w0 = kTwoPi * f0Hz;
-    const double invW0Q = 1.0 / (w0 * kLraNominalQ);
-    const double invW0Sq = 1.0 / (w0 * w0);
-
-    std::vector<double> drive(activeSamples, 0.0);
-    double maxAbs = 0.0;
-    for (size_t i = 0; i < activeSamples; ++i) {
-        const double xm = (i > 0) ? targetX[i - 1] : 0.0;
-        const double x0 = targetX[i];
-        const double xp = (i + 1 < activeSamples) ? targetX[i + 1] : 0.0;
-        const double dx = (xp - xm) / (2.0 * dt);
-        const double ddx = (xp - 2.0 * x0 + xm) / (dt * dt);
-        drive[i] = x0 + dx * invW0Q + ddx * invW0Sq;
-        maxAbs = std::max(maxAbs, std::fabs(drive[i]));
-    }
-
-    if (maxAbs < 1e-12) {
-        return out;
-    }
-    const double scale = peakAmp / maxAbs;
-    for (size_t i = 0; i < activeSamples; ++i) {
-        out[i] = clampPcmSample(drive[i] * scale);
-    }
-    return out;
-}
-
-std::vector<int8_t> synthCrispPulse(int32_t totalMs, double activeMs, double freqStartHz,
-                                    double freqEndHz, double f0Hz, double peakAmp, bool useCos,
-                                    double asym) {
-    const size_t totalSamples = static_cast<size_t>(totalMs) * kRtpSamplesPerMs;
-    const size_t activeSamples = std::min(
-            totalSamples, static_cast<size_t>(std::lround(activeMs * kRtpSamplesPerMs)));
-    if (activeSamples < 2) {
-        return std::vector<int8_t>(totalSamples, 0);
-    }
-
-    std::vector<double> targetX(activeSamples, 0.0);
-    double phase = 0.0;
-    const double dt = 1.0 / static_cast<double>(kRtpSampleRateHz);
-    const double denom = static_cast<double>(activeSamples - 1);
-
-    for (size_t i = 0; i < activeSamples; ++i) {
-        const double u = static_cast<double>(i) / denom;
-        const double freq = freqStartHz + (freqEndHz - freqStartHz) * u;
-        phase += kTwoPi * freq * dt;
-        const double uEnv = (asym > 0.0) ? std::pow(u, 1.0 - asym) : u;
-        const double s = std::sin(kPi * uEnv);
-        const double env = s * s;
-        targetX[i] = env * (useCos ? std::cos(phase) : std::sin(phase));
-    }
-    return inverseLraDrive(targetX, totalMs, f0Hz, peakAmp);
-}
-
-std::vector<int8_t> synthChirp(int32_t totalMs, double activeMs, double freqStartHz,
-                               double freqEndHz, double ampStart, double ampEnd, double fadeInMs,
-                               double fadeOutMs, double f0Hz, double peakAmp) {
-    const size_t totalSamples = static_cast<size_t>(totalMs) * kRtpSamplesPerMs;
-    const size_t activeSamples = std::min(
-            totalSamples, static_cast<size_t>(std::lround(activeMs * kRtpSamplesPerMs)));
-    if (activeSamples < 2) {
-        return std::vector<int8_t>(totalSamples, 0);
-    }
-
-    std::vector<double> targetX(activeSamples, 0.0);
-    double phase = 0.0;
-    const double dt = 1.0 / static_cast<double>(kRtpSampleRateHz);
-    const double activeSec = activeMs / 1000.0;
-    const double fadeInSec = fadeInMs / 1000.0;
-    const double fadeOutSec = fadeOutMs / 1000.0;
-    const double denom = static_cast<double>(activeSamples - 1);
-
-    for (size_t i = 0; i < activeSamples; ++i) {
-        const double t = static_cast<double>(i) * dt;
-        const double u = static_cast<double>(i) / denom;
-        const double freq = freqStartHz + (freqEndHz - freqStartHz) * u;
-        phase += kTwoPi * freq * dt;
-
-        const double amp = ampStart + (ampEnd - ampStart) * (u * (0.4 + 0.6 * u));
-        double edge = 1.0;
-        if (fadeInSec > 0.0 && t < fadeInSec) {
-            const double s = std::sin(0.5 * kPi * (t / fadeInSec));
-            edge *= s * s;
-        }
-        if (fadeOutSec > 0.0 && t > activeSec - fadeOutSec) {
-            const double s = std::sin(0.5 * kPi * ((activeSec - t) / fadeOutSec));
-            edge *= s * s;
-        }
-        targetX[i] = amp * edge * std::sin(phase);
-    }
-    return inverseLraDrive(targetX, totalMs, f0Hz, peakAmp);
-}
-
-std::vector<int8_t> synthSpin(int32_t totalMs, double f0Hz) {
-    const size_t totalSamples = static_cast<size_t>(totalMs) * kRtpSamplesPerMs;
-    const size_t activeSamples =
-            (totalMs > 5) ? static_cast<size_t>(totalMs - 5) * kRtpSamplesPerMs : totalSamples;
-    if (activeSamples < 2) {
-        return std::vector<int8_t>(totalSamples, 0);
-    }
-
-    std::vector<double> targetX(activeSamples, 0.0);
-    double phase = 0.0;
-    const double dt = 1.0 / static_cast<double>(kRtpSampleRateHz);
-    const double denom = static_cast<double>(activeSamples - 1);
-
-    for (size_t i = 0; i < activeSamples; ++i) {
-        const double u = static_cast<double>(i) / denom;
-        const double arch = std::max(0.0, std::sin(kPi * u));
-        const double freq = f0Hz * (0.65 + 0.37 * arch);
-        phase += kTwoPi * freq * dt;
-
-        const double centerDist = (u - 0.5) / 0.14;
-        const double accent = 0.75 + 0.25 * std::exp(-(centerDist * centerDist));
-        const double env = std::pow(arch, 1.8) * accent;
-        targetX[i] = env * std::sin(phase);
-    }
-    return inverseLraDrive(targetX, totalMs, f0Hz, 65.0);
 }
 
 }  // namespace
@@ -437,7 +311,7 @@ Vibrator::Vibrator() {
         }
     }
 
-    initPrimitiveWaves();
+    mWaves = haptics::renderWaves(mResonantFreqHz);
 
     ALOGI("AAC init done: type=%u f0=%.1f rtp=%d", deviceType, mResonantFreqHz, rtpReady);
     mWorker = std::thread(&Vibrator::workerLoop, this);
@@ -468,44 +342,6 @@ Vibrator::~Vibrator() {
         close(mRtpFd);
         mRtpFd = -1;
     }
-}
-
-void Vibrator::initPrimitiveWaves() {
-    const double f0 = static_cast<double>(mResonantFreqHz);
-    auto setWave = [this](CompositePrimitive p, std::vector<int8_t>&& wave) {
-        mPrimitiveWaves[static_cast<size_t>(p)] = std::move(wave);
-    };
-
-    setWave(CompositePrimitive::CLICK,
-            synthCrispPulse(kPrimClickDurationMs, 8.5, f0 * 1.20, f0 * 1.02, f0, 127.0, true, 0.0));
-    setWave(CompositePrimitive::LIGHT_TICK,
-            synthCrispPulse(kPrimLightTickDurationMs, 7.5, f0 * 1.32, f0 * 1.15, f0, 84.0, false,
-                            0.0));
-    setWave(CompositePrimitive::LOW_TICK,
-            synthCrispPulse(kPrimLowTickDurationMs, 6.5, f0 * 1.00, f0 * 0.88, f0, 64.0, false,
-                            0.0));
-    setWave(CompositePrimitive::THUD,
-            synthCrispPulse(kPrimThudDurationMs, 31.0, f0 * 0.85, f0 * 0.52, f0, 127.0, false,
-                            0.35));
-    setWave(CompositePrimitive::QUICK_RISE,
-            synthChirp(kPrimQuickRiseDurationMs, 56.0, f0 * 0.60, f0 * 1.05, 0.12, 1.00, 4.0, 6.0,
-                       f0, 122.0));
-    setWave(CompositePrimitive::SLOW_RISE,
-            synthChirp(kPrimSlowRiseDurationMs, 115.0, f0 * 0.50, f0 * 1.05, 0.08, 1.00, 6.0, 8.0,
-                       f0, 122.0));
-    setWave(CompositePrimitive::QUICK_FALL,
-            synthChirp(kPrimQuickFallDurationMs, 36.0, f0 * 1.05, f0 * 0.55, 1.00, 0.12, 3.0, 4.0,
-                       f0, 122.0));
-    setWave(CompositePrimitive::SPIN, synthSpin(kPrimSpinDurationMs, f0));
-}
-
-const std::vector<int8_t>* Vibrator::getPrimitiveWave(CompositePrimitive primitive) const {
-    const int32_t idx = static_cast<int32_t>(primitive);
-    if (idx < 0 || static_cast<size_t>(idx) >= mPrimitiveWaves.size()) {
-        return nullptr;
-    }
-    const auto& wave = mPrimitiveWaves[static_cast<size_t>(idx)];
-    return wave.empty() ? nullptr : &wave;
 }
 
 bool Vibrator::ensureRtpReadyLocked() {
@@ -625,10 +461,11 @@ bool Vibrator::playOnWindowLocked(int32_t timeoutMs, float amplitude) {
 
     updateF0(true);
     setGainLocked(levelToGain(amplitude));
+    const int32_t rampMs = std::clamp(timeoutMs / 5, kEnvelopeRampMinMs, kEnvelopeRampMaxMs);
     const int32_t envelope[4][3] = {
             {0, 0, 0},
-            {kEnvelopeRampMs, 100, 0},
-            {timeoutMs - kEnvelopeRampMs, 100, 0},
+            {rampMs, 100, 0},
+            {timeoutMs - rampMs, 100, 0},
             {timeoutMs, 0, 0},
     };
     const int32_t ret = aac_vibra_looper_envelope(&envelope[0][0], 12, true);
@@ -647,43 +484,6 @@ bool Vibrator::waitUntilCancelledLocked(std::unique_lock<std::mutex>& lock, uint
         ::android::base::ScopedLockAssertion predLock(mMutex);
         return mStopping || mGeneration != gen;
     });
-}
-
-bool Vibrator::isTransientTapBurst(const std::vector<RtpEvent>& events) {
-    float maxTransientScale = 0.0f;
-    for (const auto& ev : events) {
-        if (ev.primitive == CompositePrimitive::CLICK ||
-            ev.primitive == CompositePrimitive::LIGHT_TICK ||
-            ev.primitive == CompositePrimitive::LOW_TICK) {
-            maxTransientScale = std::max(maxTransientScale, ev.scale);
-        }
-    }
-    if (maxTransientScale <= 0.0f) {
-        return false;
-    }
-
-    bool seenTransient = false;
-    for (size_t i = 0; i < events.size(); ++i) {
-        const auto p = events[i].primitive;
-        if (p == CompositePrimitive::QUICK_RISE || p == CompositePrimitive::QUICK_FALL) {
-            if (seenTransient && i + 1 == events.size() && events[i].delayMs == 0 &&
-                events[i].scale <= maxTransientScale * kRtpQuietAccentRatio) {
-                continue;
-            }
-            return false;
-        }
-        if (p != CompositePrimitive::CLICK && p != CompositePrimitive::LIGHT_TICK &&
-            p != CompositePrimitive::LOW_TICK) {
-            return false;
-        }
-        seenTransient = true;
-        if (p == CompositePrimitive::LOW_TICK && i + 1 < events.size() &&
-            events[i + 1].primitive == CompositePrimitive::LOW_TICK &&
-            events[i + 1].delayMs == 0) {
-            return false;
-        }
-    }
-    return seenTransient;
 }
 
 bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t gen,
@@ -705,7 +505,6 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
     }
 
     stopAacLocked();
-    const bool transientTap = isTransientTapBurst(events);
     if (ioctl(mRtpFd, kRichtapSettingGain, static_cast<unsigned long>(kRtpHardwareGain)) < 0) {
         ALOGW("RICHTAP_SETTING_GAIN failed: %s", strerror(errno));
     }
@@ -723,6 +522,7 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
         TIMEOUT,
     };
 
+    const size_t lowTickMs = static_cast<size_t>(waveDesign(Wave::LOW_TICK).durationMs);
     size_t slotIdx = 0;
     size_t slotPos = 0;
     uint8_t staging[kRichtapMmapBufSize];
@@ -785,9 +585,7 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
     };
 
     auto pushScaledWave = [&](const std::vector<int8_t>& wave, float scale) -> SlotWaitResult {
-        const float clamped = std::clamp(scale, 0.0f, 1.0f);
-        const float effScale =
-                transientTap ? clamped : std::pow(clamped, kRtpScaleExponent);
+        const float effScale = haptics::strengthCurve(scale);
         size_t offset = 0;
         while (offset < wave.size()) {
             const size_t chunk = std::min(wave.size() - offset, kRichtapMmapBufSize - slotPos);
@@ -809,7 +607,7 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
     };
 
     auto pushContinuousLowTickRun = [&](size_t startIdx, size_t runLen) -> SlotWaitResult {
-        const size_t segSamples = static_cast<size_t>(kPrimLowTickDurationMs) * kRtpSamplesPerMs;
+        const size_t segSamples = lowTickMs * kRtpSamplesPerMs;
         const size_t totalSamples = runLen * segSamples;
         const size_t fadeSamples =
                 std::min<size_t>(6 * static_cast<size_t>(kRtpSamplesPerMs), totalSamples / 3);
@@ -818,35 +616,27 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
         const double freq = f0 * freqRatio;
         const double dt = 1.0 / static_cast<double>(kRtpSampleRateHz);
         const double w0 = kTwoPi * f0;
-        const double invW0Q = 1.0 / (w0 * kLraNominalQ);
+        const double invW0Q = 1.0 / (w0 * haptics::kMotorQ);
         const double invW0Sq = 1.0 / (w0 * w0);
         const double invGain = std::max(
-                0.2, std::hypot(1.0 - freqRatio * freqRatio, freqRatio / kLraNominalQ));
-        const double scaleFactor = 95.0 / invGain;
+                0.2, std::hypot(1.0 - freqRatio * freqRatio, freqRatio / haptics::kMotorQ));
+        const double scaleFactor = kLowTickRunPeak / invGain;
 
         auto xAt = [&](size_t idx) -> double {
             const size_t seg = idx / segSamples;
             const double rem =
                     static_cast<double>(idx % segSamples) / static_cast<double>(segSamples);
-            const double s0 = static_cast<double>(events[startIdx + seg].scale);
+            const double s0 = haptics::strengthCurve(events[startIdx + seg].scale);
             const double s1 = (seg + 1 < runLen)
-                                      ? static_cast<double>(events[startIdx + seg + 1].scale)
+                                      ? haptics::strengthCurve(events[startIdx + seg + 1].scale)
                                       : s0;
             const double t = static_cast<double>(idx) * dt;
             const double amp = std::clamp(s0 + (s1 - s0) * rem, 0.0, 1.0);
             double edge = 1.0;
             if (fadeSamples > 0) {
-                if (idx < fadeSamples) {
-                    const double s = std::sin(0.5 * kPi * static_cast<double>(idx) /
-                                              static_cast<double>(fadeSamples));
-                    edge *= s * s;
-                }
-                if (idx >= totalSamples - fadeSamples) {
-                    const double s =
-                            std::sin(0.5 * kPi * static_cast<double>(totalSamples - 1 - idx) /
-                                     static_cast<double>(fadeSamples));
-                    edge *= s * s;
-                }
+                const size_t toEdge = std::min(idx, totalSamples - 1 - idx);
+                edge = haptics::smootherStep(static_cast<double>(toEdge) /
+                                             static_cast<double>(fadeSamples));
             }
             return amp * edge * std::sin(kTwoPi * freq * t);
         };
@@ -880,10 +670,10 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
                 break;
             }
         }
-        if (ev.primitive == CompositePrimitive::LOW_TICK && ev.scale > 0.0f) {
+        if (ev.wave == Wave::LOW_TICK && ev.scale > 0.0f) {
             size_t j = i + 1;
             bool sameScale = true;
-            while (j < events.size() && events[j].primitive == CompositePrimitive::LOW_TICK &&
+            while (j < events.size() && events[j].wave == Wave::LOW_TICK &&
                    events[j].delayMs == 0 && events[j].scale > 0.0f) {
                 if (std::fabs(events[j].scale - ev.scale) > 1e-4f) {
                     sameScale = false;
@@ -900,89 +690,61 @@ bool Vibrator::streamRtpBurstLocked(std::unique_lock<std::mutex>& lock, uint64_t
                 continue;
             }
             if (runLen >= 2 && sameScale) {
-                const auto* tickWave = getPrimitiveWave(CompositePrimitive::LIGHT_TICK);
-                if (tickWave != nullptr) {
-                    const size_t tickSamples = tickWave->size();
-                    const size_t totalRunSamples =
-                            runLen * static_cast<size_t>(kPrimLowTickDurationMs) * kRtpSamplesPerMs;
-                    const size_t strideSamples =
-                            (runLen < kLowTickCoalesceMin)
-                                    ? totalRunSamples
-                                    : static_cast<size_t>(4 * kPrimLowTickDurationMs) *
-                                              kRtpSamplesPerMs;
+                const auto& tickWave = getWave(Wave::TICK);
+                const size_t tickSamples = tickWave.size();
+                const size_t totalRunSamples = runLen * lowTickMs * kRtpSamplesPerMs;
+                const size_t strideSamples = (runLen < kLowTickCoalesceMin)
+                                                     ? totalRunSamples
+                                                     : 4 * lowTickMs * kRtpSamplesPerMs;
 
-                    size_t emitted = 0;
-                    if (i > 0 && ev.delayMs == 0 && totalRunSamples > strideSamples) {
-                        const size_t leadGap = std::min(
-                                totalRunSamples,
-                                static_cast<size_t>(3 * kPrimLowTickDurationMs) * kRtpSamplesPerMs);
-                        status = pushZeros(leadGap);
-                        if (status != SlotWaitResult::READY) {
-                            break;
-                        }
-                        emitted += leadGap;
-                    }
-
-                    const float microTickScale = std::min(1.0f, ev.scale * 1.35f);
-                    while (emitted + tickSamples <= totalRunSamples) {
-                        status = pushScaledWave(*tickWave, microTickScale);
-                        if (status != SlotWaitResult::READY) {
-                            break;
-                        }
-                        emitted += tickSamples;
-
-                        const size_t remaining = totalRunSamples - emitted;
-                        const size_t stepPad =
-                                (strideSamples > tickSamples) ? (strideSamples - tickSamples) : 0;
-                        const bool isLastTick = (remaining < stepPad + tickSamples);
-                        if (isLastTick) {
-                            const size_t tailPad =
-                                    (j < events.size())
-                                            ? remaining
-                                            : std::min(remaining,
-                                                       static_cast<size_t>(2 * kRtpSamplesPerMs));
-                            if (tailPad > 0) {
-                                status = pushZeros(tailPad);
-                            }
-                            emitted = totalRunSamples;
-                            break;
-                        }
-                        status = pushZeros(stepPad);
-                        if (status != SlotWaitResult::READY) {
-                            break;
-                        }
-                        emitted += stepPad;
-                    }
+                size_t emitted = 0;
+                if (i > 0 && ev.delayMs == 0 && totalRunSamples > strideSamples) {
+                    const size_t leadGap =
+                            std::min(totalRunSamples, 3 * lowTickMs * kRtpSamplesPerMs);
+                    status = pushZeros(leadGap);
                     if (status != SlotWaitResult::READY) {
                         break;
                     }
+                    emitted += leadGap;
+                }
+
+                while (emitted + tickSamples <= totalRunSamples) {
+                    status = pushScaledWave(tickWave, ev.scale);
+                    if (status != SlotWaitResult::READY) {
+                        break;
+                    }
+                    emitted += tickSamples;
+
+                    const size_t remaining = totalRunSamples - emitted;
+                    const size_t stepPad =
+                            (strideSamples > tickSamples) ? (strideSamples - tickSamples) : 0;
+                    const bool isLastTick = (remaining < stepPad + tickSamples);
+                    if (isLastTick) {
+                        const size_t tailPad =
+                                (j < events.size())
+                                        ? remaining
+                                        : std::min(remaining,
+                                                   static_cast<size_t>(2 * kRtpSamplesPerMs));
+                        if (tailPad > 0) {
+                            status = pushZeros(tailPad);
+                        }
+                        emitted = totalRunSamples;
+                        break;
+                    }
+                    status = pushZeros(stepPad);
+                    if (status != SlotWaitResult::READY) {
+                        break;
+                    }
+                    emitted += stepPad;
+                }
+                if (status != SlotWaitResult::READY) {
+                    break;
                 }
                 i = j;
                 continue;
             }
         }
-        const auto* wave = getPrimitiveWave(ev.primitive);
-        if (wave == nullptr || ev.scale <= 0.0f) {
-            int32_t durMs = 0;
-            if (getPrimitiveDurationInternal(ev.primitive, &durMs) && durMs > 0) {
-                status = pushZeros(static_cast<size_t>(durMs) * kRtpSamplesPerMs);
-                if (status != SlotWaitResult::READY) {
-                    break;
-                }
-            }
-            ++i;
-            continue;
-        }
-        float eventScale = ev.scale;
-        if (transientTap &&
-            (ev.primitive == CompositePrimitive::QUICK_RISE ||
-             ev.primitive == CompositePrimitive::QUICK_FALL)) {
-            const float accentBoost = (ev.primitive == CompositePrimitive::QUICK_RISE)
-                                              ? kRtpQuietAccentRiseBoost
-                                              : kRtpQuietAccentFallBoost;
-            eventScale = std::min(1.0f, eventScale * accentBoost);
-        }
-        status = pushScaledWave(*wave, eventScale);
+        status = pushScaledWave(getWave(ev.wave), ev.scale);
         if (status != SlotWaitResult::READY) {
             break;
         }
@@ -1098,11 +860,6 @@ bool Vibrator::streamRtpContinuousLocked(std::unique_lock<std::mutex>& lock, uin
     const double dt = 1.0 / static_cast<double>(kRtpSampleRateHz);
     const double w0 = kTwoPi * f0;
 
-    auto quintic = [](double u) -> double {
-        u = std::clamp(u, 0.0, 1.0);
-        return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
-    };
-
     double prevScale = std::pow(std::clamp(mCurrentAmplitude, 0.0f, 1.0f), kRtpScaleExponent);
     SlotWaitResult status = SlotWaitResult::READY;
 
@@ -1151,14 +908,14 @@ bool Vibrator::streamRtpContinuousLocked(std::unique_lock<std::mutex>& lock, uin
                 const double amp = prevScale + (targetScale - prevScale) * frac;
 
                 if (fadeInSamples > 0 && idx < fadeInSamples) {
-                    const double env = quintic(static_cast<double>(idx) /
+                    const double env = haptics::smootherStep(static_cast<double>(idx) /
                                                static_cast<double>(fadeInSamples));
                     drv = kRtpContinuousPeak * amp * env * s;
                 } else if (brakeSamples > 0 && idx >= activeSamples - brakeSamples) {
                     const double u = static_cast<double>(activeSamples - 1 - idx) /
                                      static_cast<double>(brakeSamples);
                     if (u > 0.45) {
-                        const double env = quintic((u - 0.45) / 0.55);
+                        const double env = haptics::smootherStep((u - 0.45) / 0.55);
                         drv = kRtpContinuousPeak * amp * env * s;
                     } else {
                         const double bs = std::sin(kPi * (u / 0.45));
@@ -1288,8 +1045,8 @@ void Vibrator::workerLoop() {
                                                 onDurationToScale(step.durationMs);
                             cancelled = streamRtpBurstLocked(
                                     lock, job.generation,
-                                    {{0, CompositePrimitive::CLICK, scale}},
-                                    kPrimClickDurationMs, std::chrono::steady_clock::now());
+                                    {{0, Wave::CLICK, scale}},
+                                    waveDesign(Wave::CLICK).durationMs, std::chrono::steady_clock::now());
                         } else if (playOnWindowLocked(step.durationMs, mCurrentAmplitude)) {
                             deadline = std::chrono::steady_clock::now() +
                                        std::chrono::milliseconds(step.durationMs);
@@ -1448,36 +1205,31 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
             burst.type = StepType::RTP_BURST;
             switch (effect) {
                 case Effect::CLICK:
-                    burst.durationMs = kPrimClickDurationMs;
-                    burst.rtpEvents.push_back({0, CompositePrimitive::CLICK, rtpScale});
-                    rtpHandled = true;
+                    burst.rtpEvents = {{0, Wave::CLICK, rtpScale}};
                     break;
                 case Effect::DOUBLE_CLICK:
-                    burst.durationMs = kPrimClickDurationMs * 2 + kDoubleClickGapMs;
-                    burst.rtpEvents.push_back({0, CompositePrimitive::CLICK, rtpScale});
-                    burst.rtpEvents.push_back(
-                            {kDoubleClickGapMs, CompositePrimitive::CLICK, rtpScale});
-                    rtpHandled = true;
+                    burst.rtpEvents = {{0, Wave::CLICK, rtpScale},
+                                       {kDoubleClickGapMs, Wave::CLICK, rtpScale}};
                     break;
                 case Effect::TICK:
-                    burst.durationMs = kPrimLightTickDurationMs;
-                    burst.rtpEvents.push_back({0, CompositePrimitive::LIGHT_TICK, rtpScale});
-                    rtpHandled = true;
+                    burst.rtpEvents = {{0, Wave::TICK, rtpScale}};
                     break;
                 case Effect::TEXTURE_TICK:
-                    burst.durationMs = kPrimLightTickDurationMs;
-                    burst.rtpEvents.push_back(
-                            {0, CompositePrimitive::LIGHT_TICK, rtpScale * 0.85f});
-                    rtpHandled = true;
+                    burst.rtpEvents = {{0, Wave::LOW_TICK, rtpScale}};
                     break;
                 case Effect::THUD:
-                    burst.durationMs = kPrimThudDurationMs;
-                    burst.rtpEvents.push_back({0, CompositePrimitive::THUD, rtpScale});
-                    rtpHandled = true;
+                    burst.rtpEvents = {{0, Wave::THUD, rtpScale}};
+                    break;
+                case Effect::HEAVY_CLICK:
+                    burst.rtpEvents = {{0, Wave::HEAVY_CLICK, rtpScale}};
                     break;
                 default:
                     break;
             }
+            for (const auto& event : burst.rtpEvents) {
+                burst.durationMs += event.delayMs + waveDesign(event.wave).durationMs;
+            }
+            rtpHandled = !burst.rtpEvents.empty();
 
             if (rtpHandled) {
                 resultDurationMs = burst.durationMs;
@@ -1612,8 +1364,9 @@ std::vector<Vibrator::JobStep> Vibrator::buildRtpComposeSteps(
         int32_t durMs = 0;
         getPrimitiveDurationInternal(e.primitive, &durMs);
 
-        const bool isSilent = (e.primitive == CompositePrimitive::NOOP ||
-                               e.scale <= kRtpSilentScaleThreshold);
+        Wave wave;
+        const bool isSilent =
+                !primitiveToWave(e.primitive, &wave) || e.scale <= kRtpSilentScaleThreshold;
         if (isSilent) {
             pendingSilentMs += e.delayMs + durMs;
             continue;
@@ -1623,13 +1376,13 @@ std::vector<Vibrator::JobStep> Vibrator::buildRtpComposeSteps(
         pendingSilentMs = 0;
 
         if (inBurst && gapMs <= kRtpMaxInlineGapMs) {
-            curBurst.rtpEvents.push_back({gapMs, e.primitive, e.scale});
+            curBurst.rtpEvents.push_back({gapMs, wave, e.scale});
             curBurst.durationMs += gapMs + durMs;
         } else {
             flushBurst();
             curBurst.delayMs = gapMs;
             curBurst.durationMs = durMs;
-            curBurst.rtpEvents.push_back({0, e.primitive, e.scale});
+            curBurst.rtpEvents.push_back({0, wave, e.scale});
             inBurst = true;
         }
     }
